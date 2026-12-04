@@ -2,135 +2,80 @@ import networkx as nx
 import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch, FancyArrowPatch
 
-ENCOURAGEMENT = "welcome_offer"
-TREATMENT = "enrolled"
-OUTCOME = "spend90"
-CONFOUNDERS = {"income", "deal_seeking", "store_region"}
-COLLIDERS = {"survey_responded"}
-MEDIATORS = {"store_visits"}
-AFTER_TREATMENT = {"store_visits", "survey_response"}
-LATENT = "deal_seeking"
+LATENT = {"deal_seeking", "customer_baseline"}
 
-def build_dag() -> nx.DiGraph:
-    """Return the project DAG. Add every arrow you can justify."""
-    # initialize directed graph
-    g = nx.DiGraph()
-    # Add nodes
-    g.add_node(TREATMENT)
-    g.add_node(OUTCOME)
-    g.add_node(LATENT)
+CROSS_SECTION_EDGES = [
+    # ---- Phase 1 reference DAG ----
+    ("income", "enrolled"), ("income", "spend90"),
+    ("deal_seeking", "enrolled"), ("deal_seeking", "spend90"),
+    ("store_region", "enrolled"), ("store_region", "spend90"),
+    ("welcome_offer", "enrolled"),                       # no arrow to spend90
+    ("enrolled", "spend90"),
+    ("enrolled", "store_visits"), ("store_visits", "spend90"),
+    ("enrolled", "survey_responded"), ("spend90", "survey_responded"),
+    # ---- Phase 2 extensions ----
+    ("customer_baseline", "pre_spend"), ("customer_baseline", "spend90"),
+    ("income", "pre_spend"), ("deal_seeking", "pre_spend"),
+    ("store_region", "pre_spend"),
+    ("pre_spend", "tier_invite"), ("tier_invite", "enrolled"),
+    ("store_region", "adoption_month"),
+    ("adoption_month", "spend90"), ("adoption_month", "pre_spend"),  # calendar trend
+]
 
-    for node in CONFOUNDERS:
-        g.add_node(node)
+PANEL_EXTRA_EDGES = [
+    ("month", "spend_t"), ("month", "post_t"),
+    ("adoption_month", "post_t"),
+    ("enrolled", "treated_t"), ("post_t", "treated_t"),
+    ("treated_t", "spend_t"),
+    ("customer_baseline", "spend_t"),
+    ("income", "spend_t"), ("deal_seeking", "spend_t"),
+    ("store_region", "spend_t"),
+]
 
-    for node in COLLIDERS:
-        g.add_node(node)
 
-    for node in MEDIATORS:
-        g.add_node(node)
-
-    # Add edges
-    # edge for welcome offer to treatment
-    g.add_edge(ENCOURAGEMENT, TREATMENT)
-
-    # causal relationship from treatment to outcome
-    g.add_edge(TREATMENT, OUTCOME)
-
-    # causal relationships from confounders to treatment and outcome
-    for node in CONFOUNDERS:
-        g.add_edge(node, TREATMENT)
-        g.add_edge(node, OUTCOME)
-
-    # causal relationships from mediators to outcome
-    for node in MEDIATORS:
-        g.add_edge(TREATMENT, node)
-        g.add_edge(node, OUTCOME)
-
-    # causal relationships from colliders to treatment and outcome
-    for node in COLLIDERS:
-        g.add_edge(TREATMENT, node)
-        g.add_edge(OUTCOME, node)
-
+def build_dag(panel: bool = False) -> nx.DiGraph:
+    g = nx.DiGraph(CROSS_SECTION_EDGES + (PANEL_EXTRA_EDGES if panel else []))
+    assert nx.is_directed_acyclic_graph(g), "DAG has a cycle"
+    nx.set_node_attributes(g, {n: (n in LATENT) for n in g}, "latent")
     return g
 
-def plot_dag(g: nx.DiGraph, ax=None):
-    """Draw the DAG. Style latent nodes differently from observed ones."""
-    if ax is None:
-        _, ax = plt.subplots(figsize=(12, 8))
 
-    # Keep node placement consistent between runs.
-    pos = nx.spring_layout(g, seed=42)
+def backdoor_paths(g: nx.DiGraph, treatment: str, outcome: str):
+    """All simple paths from treatment to outcome (ignoring edge direction)
+    whose first edge points INTO the treatment."""
+    skeleton = g.to_undirected()
+    return [path for path in nx.all_simple_paths(skeleton, treatment, outcome)
+            if g.has_edge(path[1], treatment)]
 
-    # Separate key nodes from the remaining variables for styling.
-    encouragement_nodes = [node for node in g.nodes if node == ENCOURAGEMENT]
-    treatment_outcome_nodes = [
-        node for node in g.nodes if node in {TREATMENT, OUTCOME}
-    ]
-    latent_nodes = [node for node in g.nodes if node == LATENT]
-    other_nodes = [
-        node
-        for node in g.nodes
-        if node not in {ENCOURAGEMENT, TREATMENT, OUTCOME, LATENT}
-    ]
 
-    # Highlight encouragement and treatment/outcome; show other nodes in grey.
-    for nodelist, color in (
-        (encouragement_nodes, "lightgreen"),
-        (treatment_outcome_nodes, "thistle"),
-        (other_nodes, "lightgrey"),
-    ):
-        if nodelist:
-            nx.draw_networkx_nodes(
-                g,
-                pos,
-                nodelist=nodelist,
-                node_color=color,
-                node_size=1800,
-                ax=ax,
-            )
+def path_is_blocked(g: nx.DiGraph, path: list[str], adjust: set[str]) -> bool:
+    """d-separation rule for one path given the conditioning set ``adjust``."""
+    for i in range(1, len(path) - 1):
+        prev, node, nxt = path[i - 1], path[i], path[i + 1]
+        collider = g.has_edge(prev, node) and g.has_edge(nxt, node)
+        if collider:
+            opened = node in adjust or any(d in adjust for d in nx.descendants(g, node))
+            if not opened:
+                return True          # an unconditioned collider blocks the path
+        elif node in adjust:
+            return True              # a conditioned chain/fork node blocks the path
+    return False
 
-    # Keep latent nodes grey, but use a dotted outline to distinguish them.
-    if latent_nodes:
-        latent_collection = nx.draw_networkx_nodes(
-            g,
-            pos,
-            nodelist=latent_nodes,
-            node_color="lightgrey",
-            node_size=1800,
-            ax=ax,
-        )
-        latent_collection.set_linestyle(":")
 
-    # Show causal direction with arrows and identify nodes with labels.
-    nx.draw_networkx_edges(
-        g,
-        pos,
-        arrows=True,
-        arrowstyle="-|>",
-        arrowsize=20,
-        ax=ax,
-    )
-    nx.draw_networkx_labels(g, pos, ax=ax)
+def open_backdoor_paths(g: nx.DiGraph, treatment: str, outcome: str,
+                        adjust: set[str] | None = None):
+    adjust = set(adjust or ())
+    return [p for p in backdoor_paths(g, treatment, outcome)
+            if not path_is_blocked(g, p, adjust)]
 
-    ax.set_title("Causal DAG")
-    ax.set_axis_off()
-    return ax
 
-def backdoor_paths(g: nx.DiGraph, treatment: str, outcome: str) -> list[list[str]]:
-    """Return all backdoor paths: paths from treatment to outcome whose
-    first edge points INTO the treatment."""
-    undirected = g.to_undirected()
-    paths = []
+def backdoor_satisfied(g: nx.DiGraph, treatment: str, outcome: str, adjust: set[str]) -> bool:
+    """Cross-check with networkx: delete arrows OUT of the treatment, then ask
+    whether treatment and outcome are d-separated given ``adjust``."""
+    g2 = g.copy()
+    g2.remove_edges_from(list(g2.out_edges(treatment)))
+    return nx.is_d_separator(g2, {treatment}, {outcome}, set(adjust))
 
-    for parent in g.predecessors(treatment):
-        if parent == outcome:
-            continue
-        for path in nx.all_simple_paths(undirected, treatment, outcome):
-            if len(path) >= 3 and path[1] == parent:
-                paths.append(path)
-
-    # Preserve a stable, readable order in plots and notebook output.
-    return sorted(paths, key=lambda path: tuple(path))
 
 
 
